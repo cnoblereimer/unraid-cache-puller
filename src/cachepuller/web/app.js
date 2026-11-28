@@ -251,7 +251,12 @@ function renderOverview(o) {
       el("thead", {}, el("tr", {}, el("th", {}, "Share"), el("th", {}, "Status"), el("th", {}, "Storage"), el("th", { class: "num" }, "Frequently used"))),
       el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { colspan: 4, class: "empty" }, "No share configs found.")))))));
 
-  nodes.push(el("p", { class: "hint" }, `Cache Puller ${o.version} · array disks: ${o.disks.join(", ") || "none mounted"}`));
+  const build = o.build || {};
+  const buildText = build.commit
+    ? `build ${build.commit}${build.date ? ", " + new Date(build.date).toLocaleDateString() : ""}`
+    : "local build";
+  nodes.push(el("p", { class: "hint", title: "The build changes with every update, even when the version number doesn't." },
+    `Cache Puller ${o.version} (${buildText}) · array disks: ${o.disks.join(", ") || "none mounted"}`));
   root.replaceChildren(...nodes);
 }
 

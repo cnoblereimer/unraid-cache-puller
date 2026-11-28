@@ -14,6 +14,13 @@ ENV PYTHONUNBUFFERED=1 \
     CONFIG_DIR=/config \
     UI_PORT=8080
 
+# Which build this is (shown in the web UI and the log). Set by CI; declared
+# after the install step so a new commit doesn't invalidate that layer.
+ARG GIT_SHA=""
+ARG BUILD_DATE=""
+ENV CACHE_PULLER_BUILD=$GIT_SHA \
+    CACHE_PULLER_BUILD_DATE=$BUILD_DATE
+
 VOLUME /config
 EXPOSE 8080
 HEALTHCHECK --interval=60s --timeout=5s --start-period=60s \

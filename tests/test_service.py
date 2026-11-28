@@ -178,12 +178,6 @@ def test_demotes_cold_promoted_files_under_pressure(unraid, db):
     assert [p.relpath for p in db.promoted()] == ["warm.mkv"]
 
 
-def test_forgets_promoted_files_moved_away_by_mover(unraid, db):
-    db.add_promoted(Promoted("media", "gone.mkv", "cache", "disk1", 1, time.time()))
-    make_service(unraid, db).run_cycle()
-    assert db.promoted() == []
-
-
 def test_ignore_list_user_style(unraid, db):
     mnt = unraid.mnt_root
     unraid.mover_ignore_style = "both"

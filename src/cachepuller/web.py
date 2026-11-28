@@ -108,6 +108,7 @@ class Api:
             "cycle": d.cycle_state(),
             "cleanup": d.cleanup_state(),
             "ledger": d.ledger_state(),
+            "mover": d.mover_state(),
             "ignore_stats_at": ignore.get("at"),
             "counts": {
                 "tracked": tracked,
@@ -118,6 +119,10 @@ class Api:
             "min_score": cfg.min_score,
             "mover_ignore_file": cfg.mover_ignore_file,
         }
+
+    def mover(self) -> dict:
+        """What the mover is doing right now (polled often while it runs)."""
+        return self.d.mover_state()
 
     COUNTS_TTL = 15.0
 
@@ -360,6 +365,8 @@ def make_handler(api: Api, password: str | None):
                     return self._send(HTTPStatus.OK, _static(name), ctype)
                 if url.path == "/api/overview":
                     return self._json(HTTPStatus.OK, api.overview())
+                if url.path == "/api/mover":
+                    return self._json(HTTPStatus.OK, api.mover())
                 if url.path == "/api/files":
                     return self._json(HTTPStatus.OK, api.files(
                         q=qs.get("q", ""), hot_only=qs.get("hot") == "1",

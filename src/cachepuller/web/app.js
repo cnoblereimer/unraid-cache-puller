@@ -182,6 +182,11 @@ function renderOverview(o) {
       "Only shares with a pool as primary storage and the array as secondary storage are managed. Check the share list below and the Shares settings.")));
   }
 
+  // The mover: at the top while it runs, below the status cards otherwise.
+  const moverBox = el("div", { id: "mover-card" });
+  const moverBusy = !!(o.mover && o.mover.running);
+  if (moverBusy) nodes.push(moverBox);
+
   // Safety + tracking + last run
   const gates = el("ul", { class: "gates" }, o.gates.map((g) => el("li", {},
     el("span", { class: "gate-icon " + (g.ok ? "ok" : "bad") }, g.ok ? "✓" : "✕"),
@@ -228,6 +233,7 @@ function renderOverview(o) {
       el("h2", {}, allOk ? "Safe to move files" : "Moving is paused"), gates),
     el("div", { class: "card" }, el("h2", {}, "Usage tracking"), tracking, trackerWarn),
     el("div", { class: "card" }, el("h2", {}, "Last run"), last)));
+  if (!moverBusy) nodes.push(moverBox);
 
   // Pools
   if (o.pools.length) {
@@ -258,6 +264,276 @@ function renderOverview(o) {
   nodes.push(el("p", { class: "hint", title: "The build changes with every update, even when the version number doesn't." },
     `Cache Puller ${o.version} (${buildText}) · array disks: ${o.disks.join(", ") || "none mounted"}`));
   root.replaceChildren(...nodes);
+  renderMover(o.mover, o);
+}
+
+// ---- mover -------------------------------------------------------------------
+
+function duration(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  if (h >= 48) return `${Math.round(s / 86400)} days`;
+  return m === 60 ? `${h + 1} h` : m ? `${h} h ${m} min` : `${h} h`;
+}
+// "today at 3:40 AM", "tomorrow at 3:40 AM", "Sunday at 4:30 AM", "12 Dec at 1:00 AM"
+function clock(ts) {
+  const d = new Date(ts * 1000);
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000);
+  if (days === 0) return `today at ${time}`;
+  if (days === 1) return `tomorrow at ${time}`;
+  if (days === -1) return `yesterday at ${time}`;
+  if (days > 1 && days < 7) return `${d.toLocaleDateString([], { weekday: "long" })} at ${time}`;
+  return `${d.toLocaleDateString([], { day: "numeric", month: "short" })} at ${time}`;
+}
+const speed = (n) => n > 0 ? `${bytes(n)}/s` : "–";
+const PLACE_KINDS = { pool: "cache pool", disk: "array disk", array: "disk picked by Unraid" };
+const moverName = (m, kind) => kind === "tuning"
+  ? `Mover Tuning${m.tuning && m.tuning.version ? " " + m.tuning.version : ""}` : "Unraid mover";
+
+function renderMover(m, o) {
+  const box = $("#mover-card");
+  if (!box) return;
+  if (!m || !m.enabled) { box.replaceChildren(); return; }
+  box.replaceChildren(m.running && m.run ? moverRunning(m, o) : moverIdle(m, o));
+}
+
+function progressBar(pct, cls, label) {
+  const known = pct !== null && pct !== undefined;
+  return el("div", { class: "progress " + (cls || "") + (known ? "" : " unknown"), role: "progressbar",
+    "aria-label": label, "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": known ? Math.round(pct) : null },
+    known && pct <= 0 ? null : el("span", { style: { width: (known ? Math.min(100, pct) : 100) + "%" } }));
+}
+
+function placeBox(side, place, o) {
+  if (!place) {
+    return el("div", { class: "place unknown" }, el("div", { class: "place-side" }, side),
+      el("div", { class: "place-name" }, "?"), el("div", { class: "place-kind" }, "not known yet"));
+  }
+  const pool = place.kind === "pool" && (o.pools || []).find((p) => p.name === place.name && p.total);
+  return el("div", { class: "place " + place.kind },
+    el("div", { class: "place-side" }, side),
+    el("div", { class: "place-name" }, place.name),
+    el("div", { class: "place-kind" }, PLACE_KINDS[place.kind] || ""),
+    pool ? el("div", { class: "place-usage", title: `${bytes(pool.used)} of ${bytes(pool.total)} used` },
+      progressBar((pool.used / pool.total) * 100, "thin", `${place.name} usage`),
+      el("span", {}, `${Math.round((pool.used / pool.total) * 100)}% full`)) : null);
+}
+
+function moverRunning(m, o) {
+  const r = m.run;
+  const PHASES = {
+    moving: ["Moving", "info"], calculating: ["Working out what to move", "warn"],
+    paused: ["Paused", "warn"], working: [r.action || "Working", "info"],
+  };
+  const [phaseLabel, phaseCls] = PHASES[r.phase] || PHASES.working;
+  const cur = r.current;
+
+  // When: the headline.
+  let headline, sub;
+  if (r.phase === "paused") {
+    headline = "Paused";
+    sub = "The finish time comes back when the mover is resumed.";
+  } else if (r.phase === "calculating") {
+    headline = "Working out what to move…";
+    sub = "The total and the finish time appear once files start moving.";
+  } else if (r.eta !== null && r.eta < 20) {
+    headline = "Almost done";
+    sub = r.action && r.phase !== "moving" ? r.action : "Finishing the last files.";
+  } else if (r.eta !== null) {
+    headline = `Done ${clock(r.finish_at)}`;
+    sub = `in about ${duration(r.eta)} · ${bytes(r.remaining)} left`;
+  } else if (r.total === null) {
+    headline = "Finish time not known";
+    sub = "Unraid's own mover doesn't say how much is left. On Unraid 7.4 or newer, turn on Mover Progress in Mover Settings; Mover Tuning reports it on any version.";
+  } else {
+    headline = r.phase === "moving" ? "Measuring speed…" : (r.action || "Working…");
+    sub = r.remaining ? `${bytes(r.remaining)} left` : "";
+  }
+
+  const overall = r.total ? el("div", { class: "mover-overall" },
+    el("div", { class: "mover-bar-head" },
+      el("span", {}, `${bytes(r.done)} of ${bytes(r.total)} moved`),
+      el("strong", {}, `${r.percent.toFixed(r.percent < 10 ? 1 : 0)}%`)),
+    progressBar(r.percent, "big", "Mover progress")) : null;
+
+  // Where: source -> destination, with the current speed on the arrow.
+  const paused = r.phase !== "moving";
+  const period = 700;
+  const lane = el("div", { class: "lane" + (paused ? " still" : "") },
+    el("div", { class: "lane-speed" }, r.phase === "moving" ? speed(r.rate || r.rate_average) : phaseLabel),
+    el("div", { class: "lane-track", "aria-hidden": "true" },
+      // Keeps the dashes in step with the clock, so re-drawing doesn't make them jump.
+      el("i", { style: { animationDelay: `-${Date.now() % period}ms` } })),
+    el("div", { class: "lane-verb" }, cur && cur.verb === "sync" ? "copying" : "moving"));
+  const where = cur ? el("div", { class: "mover-where" },
+    placeBox("From", cur.from, o), lane, placeBox("To", cur.to, o)) : null;
+
+  // What: the file in hand.
+  let what = null;
+  if (cur) {
+    const fileText = cur.pos !== null && cur.size
+      ? `${bytes(cur.pos)} of ${bytes(cur.size)} (${Math.round(cur.percent)}%)`
+      : cur.size ? bytes(cur.size) : "";
+    what = el("div", { class: "mover-file" },
+      el("div", { class: "mover-file-head" },
+        el("div", { class: "path" }, el("div", { class: "share" }, cur.share), el("div", { class: "name" }, cur.relpath)),
+        el("span", { class: "part-figure" }, fileText)),
+      cur.pos !== null && cur.size ? progressBar(cur.percent, "thin", "Progress of this file") : null);
+  } else if (r.phase === "working" && r.action) {
+    what = el("p", { class: "hint" }, r.action);
+  }
+
+  const plan = r.plan;
+  const filesText = plan && plan.flows.every((f) => f.done_files !== null)
+    ? `${plan.flows.reduce((n, f) => n + f.done_files, 0).toLocaleString()} of ${plan.files.toLocaleString()}`
+    : plan ? plan.files.toLocaleString() : r.files_seen.toLocaleString();
+  const stats = el("div", { class: "stats mover-stats" },
+    stat(speed(r.rate), "speed now"),
+    stat(speed(r.rate_average), "average speed"),
+    stat(duration(Date.now() / 1000 - r.started), "running for"),
+    stat(filesText, plan ? "files done" : "files seen moving"));
+
+  let flows = null;
+  if (plan && plan.flows.length) {
+    const rows = plan.flows.map((f) => {
+      const pct = f.done_bytes === null ? null : f.bytes ? (f.done_bytes / f.bytes) * 100 : (f.done_files >= f.files ? 100 : 0);
+      const state = pct === null ? "" : pct >= 100 ? "Done" : f.active ? "Moving now" : pct > 0 ? "Part done" : "Waiting";
+      return el("tr", { class: f.active ? "active" : "" },
+        el("td", {}, el("strong", {}, f.share)),
+        el("td", { class: "nowrap" }, `${f.from.name} → ${f.to.name}`, f.verb === "sync" ? " (copy)" : ""),
+        el("td", { class: "num hide-sm" }, f.files.toLocaleString()),
+        el("td", { class: "num" }, bytes(f.bytes)),
+        el("td", { class: "flow-progress" }, pct === null ? "–" : [progressBar(pct, "thin", `${f.share} progress`),
+          el("span", { class: "reason" }, state)]));
+    });
+    flows = el("div", { class: "mover-plan" },
+      el("h3", {}, "What this run moves"),
+      el("div", { class: "table-wrap", style: { boxShadow: "none" } }, el("table", { class: "data" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Share"), el("th", {}, "From → to"),
+          el("th", { class: "num hide-sm" }, "Files"), el("th", { class: "num" }, "Size"), el("th", {}, "Progress"))),
+        el("tbody", {}, rows))));
+  }
+
+  const recent = r.recent && r.recent.length ? el("p", { class: "hint mover-recent" }, "Just finished: ",
+    r.recent.slice(0, 3).map((f, i) => [i ? ", " : "", el("span", { title: f.path }, f.relpath.split("/").pop())])) : null;
+
+  const basis = { status: "Figures reported by the mover itself.",
+    plan: "Total taken from Mover Tuning's plan for this run; speed measured here.",
+    processes: "Measured by watching the mover's file activity." }[r.source];
+  return el("div", { class: "card mover running" },
+    el("div", { class: "mover-head" },
+      el("h2", {}, "Mover"),
+      el("span", { class: "badge " + phaseCls }, phaseLabel),
+      el("span", { class: "hint" }, moverName(m, r.kind))),
+    el("div", { class: "mover-when" }, el("div", { class: "mover-headline" }, headline), el("div", { class: "hint" }, sub)),
+    overall, where, what, stats, flows, recent,
+    el("p", { class: "hint mover-basis" }, basis));
+}
+
+function moverIdle(m, o) {
+  const t = m.tuning || {};
+  const kindText = t.installed ? moverName(m, "tuning") : t.installed === false ? "Unraid mover" : "";
+  const parts = [];
+
+  // When: the next run.
+  const next = (m.schedule || []).find((e) => e.next_at);
+  if (t.installed && t.disabled && !next) {
+    parts.push(el("div", { class: "mover-when" }, el("div", { class: "mover-headline" }, "No run scheduled"),
+      el("div", { class: "hint" }, "The schedule is switched off in Mover Tuning.")));
+  } else if (next) {
+    parts.push(el("div", { class: "mover-when" },
+      el("div", { class: "mover-headline" }, `Next run ${clock(next.next_at)}`),
+      el("div", { class: "hint" }, `${until(next.next_at)} · ${next.label}`)));
+    const others = m.schedule.filter((e) => e !== next && e.next_at);
+    if (others.length) {
+      parts.push(el("p", { class: "hint" }, "Also: ",
+        others.map((e, i) => [i ? "; " : "", `${e.label} ${clock(e.next_at)}`])));
+    }
+  } else {
+    parts.push(el("div", { class: "mover-when" }, el("div", { class: "mover-headline" }, "No run scheduled"),
+      el("div", { class: "hint" }, m.sources && m.sources.host === false
+        ? "The server's schedule can't be read from inside the container, so the next run isn't known. A running mover is still shown here."
+        : "No mover schedule was found on the server.")));
+  }
+
+  // Will that run move anything? Mover Tuning only moves above its threshold.
+  if (t.installed && t.moving_threshold !== null && t.moving_threshold !== undefined && t.moving_threshold > 0) {
+    const pools = (o.pools || []).filter((p) => p.mounted && p.total);
+    if (pools.length) {
+      parts.push(el("div", { class: "mover-gauges" }, pools.map((p) => {
+        const pct = (p.used / p.total) * 100;
+        const over = pct >= t.moving_threshold;
+        const free = t.freeing_threshold;
+        return el("div", { class: "gauge" },
+          el("div", { class: "pool-head" },
+            el("span", { class: "pool-name" }, p.name),
+            el("span", { class: "badge plain " + (over ? "info" : "") },
+              over ? "Above the threshold: the next run moves files" : "Below the threshold: the next run moves nothing")),
+          el("div", { class: "bar gauge-bar", role: "img",
+            "aria-label": `${p.name} is ${Math.round(pct)}% full; Mover Tuning moves files above ${t.moving_threshold}%` },
+            el("div", { class: "segs" }, el("div", { class: "seg " + (over ? "over" : "other"), style: { width: pct + "%" } })),
+            el("div", { class: "limit", style: { left: t.moving_threshold + "%" }, title: `Mover Tuning starts moving above ${t.moving_threshold}%` }),
+            free !== null && free !== undefined && free < t.moving_threshold
+              ? el("div", { class: "limit dashed", style: { left: free + "%" }, title: `and keeps moving until the pool is down to ${free}%` }) : null),
+          el("div", { class: "gauge-scale" },
+            el("span", {}, `${Math.round(pct)}% full now`),
+            el("span", {}, `moves above ${t.moving_threshold}%` + (free !== null && free !== undefined && free < t.moving_threshold ? `, down to ${free}%` : ""))));
+      })));
+    }
+  }
+
+  // Rules that decide what a run moves.
+  const chips = [];
+  if (t.installed) {
+    if (t.test_mode) chips.push(["warn", "Test mode is on: runs only log what they would move"]);
+    if (t.age_filter) chips.push(["", t.age_days > 0 ? `Only files older than ${t.age_days} day${t.age_days === 1 ? "" : "s"}` : "Only older files (age set automatically)"]);
+    const needsList = o.mover_ignore_file && (o.shares || []).some((s) => s.status === "managed" && s.use_cache === "yes");
+    if (t.ignore_list_is_ours === true) chips.push(["ok", "Leaves Cache Puller's frequently used files on the cache"]);
+    else if (needsList && t.ignore_list_is_ours === false) chips.push(["warn", "Not using Cache Puller's ignore list: frequently used files get moved back to the array"]);
+    else if (needsList && t.ignore_list) chips.push(["", `Ignore list: ${t.ignore_list} (can't confirm it is Cache Puller's)`]);
+    if (t.watchdog && t.watchdog_threshold) chips.push(["", `Also starts by itself when a pool passes ${t.watchdog_threshold}%`]);
+  }
+  if (chips.length) parts.push(el("div", { class: "mover-rules" }, chips.map(([cls, text]) => el("span", { class: "badge plain " + cls }, text))));
+
+  const last = m.last_run;
+  if (last) {
+    const moved = last.bytes ? `moved ${last.exact ? "" : "about "}${bytes(last.bytes)}` + (last.files ? ` in ${last.files.toLocaleString()} file${last.files === 1 ? "" : "s"}` : "")
+      : "moved nothing";
+    parts.push(el("p", { class: "hint", title: when(last.ended) },
+      `Last run ${clock(last.started)}: ${moved}, took ${duration(last.ended - last.started)}.`));
+  } else {
+    parts.push(el("p", { class: "hint" }, "No mover run seen since Cache Puller started watching. When one starts, this card shows what is moving, where to, and when it will be done."));
+  }
+  if (t.installed === null) {
+    parts.push(el("p", { class: "hint" }, "Mover Tuning's settings can't be read from inside the container (the container needs pid: host and SYS_PTRACE)."));
+  }
+
+  return el("div", { class: "card mover" },
+    el("div", { class: "mover-head" },
+      el("h2", {}, "Mover"),
+      el("span", { class: "badge" }, "Idle"),
+      kindText ? el("span", { class: "hint" }, kindText) : null),
+    parts);
+}
+
+// While the mover runs, its card is refreshed more often than the rest of the page.
+let moverPolling = false;
+async function pollMover() {
+  const o = state.overview;
+  if (moverPolling || refreshing || document.hidden || state.tab !== "overview" || !o || !o.mover || !o.mover.enabled) return;
+  moverPolling = true;
+  try {
+    const m = await api("/api/mover");
+    const changed = m.running !== o.mover.running;
+    o.mover = m;
+    if (changed) await refresh();  // the card changes place, and the safety checks change with it
+    else renderMover(m, o);
+  } catch (_) { /* the regular refresh reports connection problems */ } finally {
+    moverPolling = false;
+  }
 }
 
 function storageText(s) {
@@ -521,6 +797,7 @@ const ACTIONS = {
   promote: "Array → cache",
   demote: "Cache → array",
   mover: "Cache → array (by the mover)",
+  mover_run: "Mover run",
   gone: "No longer on the cache",
   recovered: "Put back on record",
 };
@@ -734,6 +1011,7 @@ function init() {
   showTab(TABS.includes(initial) ? initial : "overview");
   // Keep the page live, but never re-render the settings form under the user's cursor.
   setInterval(() => { if (!document.hidden && state.tab !== "settings") refresh(); }, 10000);
+  setInterval(pollMover, 2000);
 }
 
 init();

@@ -50,6 +50,7 @@ class Daemon:
         self.generation = 0
         self.resync_running = False
         self._resynced_at_start = False
+        self.mover = None  # MoverMonitor, when the mover is being watched
 
     # -- configuration -----------------------------------------------------
 
@@ -62,6 +63,8 @@ class Daemon:
         self.db.set_half_life(cfg.half_life)
         if self.tracker is not None:
             self.tracker.debounce = cfg.access_debounce
+        if self.mover is not None:
+            self.mover.cfg = cfg
         if cfg.run_interval != old_interval and self.last_cycle_end is not None:
             self.next_cycle = self.last_cycle_end + cfg.run_interval
         if not cfg.cleanup_interval:
@@ -237,6 +240,11 @@ class Daemon:
             "removed_on_delete": self.deleted_removed,
             "last": asdict(self.last_cleanup) if self.last_cleanup else None,
         }
+
+    def mover_state(self) -> dict:
+        if self.mover is None:
+            return {"enabled": False}
+        return self.mover.state()
 
     def tracker_state(self) -> dict:
         t = self.tracker

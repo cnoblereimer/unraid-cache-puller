@@ -110,6 +110,12 @@ class Config:
     mover_ignore_file: str = "/config/mover-ignore.txt"
     mover_ignore_style: str = "pool"  # "pool", "user" or "both"
 
+    # Watching the mover (what it moves, where to, when it will finish). Host
+    # files that aren't mounted are read through host_root, which --pid=host
+    # and SYS_PTRACE make available.
+    mover_monitor: bool = True
+    host_root: str = "/proc/1/root"
+
     # Access tracking backend: "auto" (fanotify, else inotify), "fanotify" or "inotify"
     tracker: str = "auto"
 
@@ -138,6 +144,7 @@ class Config:
             "MOVER_IGNORE_STYLE": "mover_ignore_style",
             "LOG_LEVEL": "log_level",
             "TRACKER": "tracker",
+            "HOST_ROOT": "host_root",
         }
         for key, attr in str_fields.items():
             if (v := get(key)) is not None:
@@ -152,6 +159,7 @@ class Config:
             "SKIP_DURING_PARITY": "skip_during_parity",
             "REQUIRE_ARRAY_STATE": "require_array_state",
             "REQUIRE_MOUNTS": "require_mounts",
+            "MOVER_MONITOR": "mover_monitor",
         }
         for key, attr in bool_fields.items():
             if (v := get(key)) is not None:

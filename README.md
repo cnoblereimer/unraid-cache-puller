@@ -102,6 +102,10 @@ Actions on every change to `main`.
 
 To update: **Update Stack** (downloads the latest image), then **Compose Up**.
 Your data and settings live in `/mnt/user/appdata/cache-puller` and are kept.
+The line at the bottom of the Overview shows which build is running, e.g.
+*Cache Puller 0.2.0 (build 78eea19, 28/11/2026)*. The build changes with every
+update, so that's the way to check an update arrived; the same text is the
+first line of the container log.
 
 **Image tags:** `latest` follows `main`; version tags such as `0.2.0` are
 published for releases (git tags `v0.2.0`); `sha-<commit>` pins an exact build.

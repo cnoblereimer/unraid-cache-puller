@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
+from . import __version__, build_info
 from .config import ConfigError
 from .daemon import Busy, Daemon
 from .db import FileFilter, is_hot
@@ -96,6 +96,7 @@ class Api:
 
         return {
             "version": __version__,
+            "build": build_info(),
             "now": now,
             "dry_run": cfg.dry_run,
             "started_at": d.started_at,

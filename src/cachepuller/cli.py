@@ -15,7 +15,7 @@ import signal
 import sys
 import time
 
-from . import __version__
+from . import version_string
 from .config import Config, ConfigError
 from .db import Database, FileFilter
 from .safety import host_pid_visible, mover_running
@@ -45,7 +45,7 @@ def cmd_run(cfg: Config, store: SettingsStore) -> int:
     from .tracker import AccessTracker  # needs inotify, only import when running
     from .web import start_web
 
-    log.info("unraid-cache-puller %s starting%s", __version__, " (DRY RUN)" if cfg.dry_run else "")
+    log.info("unraid-cache-puller %s starting%s", version_string(), " (DRY RUN)" if cfg.dry_run else "")
     db = _open_db(cfg)
     tracker = AccessTracker(db, cfg.access_debounce, mode=cfg.tracker)
     daemon = Daemon(cfg, db, store, tracker)
@@ -188,7 +188,7 @@ def cmd_status(cfg: Config, limit: int) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cache-puller", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--version", action="version", version=version_string())
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("run", help="run the daemon (default)")
     sub.add_parser("once", help="run a single move cycle and exit")

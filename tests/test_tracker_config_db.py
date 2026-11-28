@@ -170,3 +170,14 @@ def test_inotify_reports_deleted_files(tmp_path):
     assert tr.take_deleted(0) == []
     tr.stop()
     db.close()
+
+
+def test_version_string(monkeypatch):
+    import cachepuller
+
+    monkeypatch.delenv("CACHE_PULLER_BUILD", raising=False)
+    assert cachepuller.version_string() == f"{cachepuller.__version__} (local build)"
+    monkeypatch.setenv("CACHE_PULLER_BUILD", "78eea19b5d9e62699258790883fc452e8f44d9a2")
+    monkeypatch.setenv("CACHE_PULLER_BUILD_DATE", "2026-11-28T21:34:38Z")
+    assert cachepuller.version_string() == f"{cachepuller.__version__} (build 78eea19, 2026-11-28)"
+    assert cachepuller.build_info() == {"commit": "78eea19", "date": "2026-11-28T21:34:38Z"}

@@ -209,7 +209,8 @@ def test_ignore_list_stats_separate_moved_from_kept(unraid, db):
     hot(db, "media", "native.mkv")
     svc.run_cycle()
     stats = json.loads(db.get_meta("ignore_stats"))["pools"]["cache"]
-    assert stats == {"listed_files": 2, "listed_bytes": 1400, "kept_files": 1, "kept_bytes": 400}
+    assert stats == {"listed_files": 2, "listed_bytes": 1400, "kept_files": 1, "kept_bytes": 400,
+                     "released_files": 0, "released_bytes": 0}
 
 
 def test_resync_marks_records_from_older_versions(unraid, db, xattrs):

@@ -69,7 +69,8 @@ class Api:
                      "limit_percent": cfg.cache_max_percent, "min_free": cfg.cache_min_free,
                      "promoted_bytes": sum(p.size for p in promoted if p.pool == pool),
                      "promoted_files": sum(1 for p in promoted if p.pool == pool),
-                     "kept_bytes": 0, "kept_files": 0, "listed_files": 0}
+                     "kept_bytes": 0, "kept_files": 0, "listed_files": 0,
+                     "released_bytes": 0, "released_files": 0}
             entry.update(ignore.get("pools", {}).get(pool, {}))
             if entry["mounted"]:
                 try:

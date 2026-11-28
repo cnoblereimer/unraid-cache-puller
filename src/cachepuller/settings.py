@@ -71,6 +71,11 @@ FIELDS: list[Field] = [
           "Minimum free space to leave on the pool, e.g. 50G."),
     Field("DEMOTE_ON_PRESSURE", "demote_on_pressure", "Move cold files back when the pool is full", "pool", "bool",
           "Only files this app moved to the pool are ever moved back."),
+    Field("IGNORE_LIST_CAP", "ignore_list_cap", "Let the mover make room when the pool is over the limit",
+          "pool", "bool",
+          "The mover ignore list normally keeps every frequently used file on the pool. With this on, while the "
+          "pool is above the maximum usage the list keeps only the most used files that fit under it, and the "
+          "mover moves the rest to the array."),
     Field("MAX_BYTES_PER_RUN", "max_bytes_per_run", "Max data per run", "pool", "size",
           "Upper limit on data moved per run, e.g. 200G."),
     Field("MAX_FILES_PER_RUN", "max_files_per_run", "Max files per run", "pool", "number",

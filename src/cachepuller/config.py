@@ -109,6 +109,8 @@ class Config:
     # Mover integration
     mover_ignore_file: str = "/config/mover-ignore.txt"
     mover_ignore_style: str = "pool"  # "pool", "user" or "both"
+    # While a pool is over its limit, protect only as much as the limit allows.
+    ignore_list_cap: bool = True
 
     # Watching the mover (what it moves, where to, when it will finish). Host
     # files that aren't mounted are read through host_root, which --pid=host
@@ -160,6 +162,7 @@ class Config:
             "REQUIRE_ARRAY_STATE": "require_array_state",
             "REQUIRE_MOUNTS": "require_mounts",
             "MOVER_MONITOR": "mover_monitor",
+            "IGNORE_LIST_CAP": "ignore_list_cap",
         }
         for key, attr in bool_fields.items():
             if (v := get(key)) is not None:

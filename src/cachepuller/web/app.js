@@ -595,6 +595,10 @@ function poolNotes(o) {
   if (o.mover_ignore_file && o.ignore_stats_at) {
     notes.push(`"Kept from the mover" is measured at the end of each run (last: ${ago(o.ignore_stats_at)}), with the minimum score in use then.`);
   }
+  for (const p of o.pools || []) {
+    if (!p.released_files) continue;
+    notes.push(`${p.name} is over its ${p.limit_percent}% limit, so ${p.released_files.toLocaleString()} frequently used file(s) (${bytes(p.released_bytes)}), the least used of them, ${o.dry_run ? "would be" : "were"} left off the mover ignore list. The mover moves them to the array on its next run to make room.`);
+  }
   const l = o.ledger || {};
   if (l.running) notes.push("Checking the record of moved files against the cache…");
   if (l.missing) notes.push(`${l.missing.toLocaleString()} moved file(s) can't be found right now. They stay on record for a few hours in case a disk is only temporarily unavailable, and aren't counted above.`);

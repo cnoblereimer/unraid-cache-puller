@@ -802,10 +802,64 @@ class Service:
 
     # -- mover ignore list -------------------------------------------------
 
+    # Looking at every file of the "yes" shares on a pool is given up after this
+    # many entries or seconds; the list is then left uncapped for this run.
+    MOVABLE_SCAN_ENTRIES = 500_000
+    MOVABLE_SCAN_SECONDS = 30.0
+
+    def _movable_bytes(self, pool: str, share_names: list[str]) -> int | None:
+        """Bytes on ``pool`` in shares the mover empties to the array. None if too many to count."""
+        total = entries = 0
+        deadline = time.monotonic() + self.MOVABLE_SCAN_SECONDS
+        stack = [self._p(pool, name) for name in share_names]
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as it:
+                    for e in it:
+                        entries += 1
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                            elif e.is_file(follow_symlinks=False):
+                                total += e.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            if entries > self.MOVABLE_SCAN_ENTRIES or time.monotonic() > deadline or self.stop.is_set():
+                return None
+        return total
+
+    def _ignore_budget(self, pool: str, listed_bytes: int) -> int | None:
+        """How much the ignore list may protect on ``pool``; None = no limit.
+
+        Once the mover has taken everything it is allowed to, the pool holds
+        what the mover never moves (cache-only shares and the like) plus the
+        files on the list. That has to fit under the pool limit, or the pool
+        stays too full with nothing the mover may take.
+        """
+        try:
+            usage = self.usage_fn(self._p(pool))
+        except OSError:
+            return None
+        limit_used = int(usage.total * self.cfg.cache_max_percent / 100)
+        if usage.used <= limit_used:
+            return None
+        yes = [s.name for s in load_shares(self.cfg).values()
+               if s.use_cache == "yes" and s.pool == pool]
+        movable = self._movable_bytes(pool, yes)
+        if movable is None:
+            log.info("pool %s: too many files to size up; mover ignore list not capped this run", pool)
+            return None
+        fixed = max(0, usage.used - max(movable, listed_bytes))
+        return max(0, limit_used - fixed)
+
     def write_mover_ignore(self, shares: list[Share], now: float) -> int:
         """Write hot files that are on a pool, so the mover leaves them there.
 
         Only "yes" shares need this (the mover moves them pool -> array).
+        While a pool is over its limit, the list protects the hottest files
+        only as far as the limit allows; the rest is left to the mover.
         """
         path = self.cfg.mover_ignore_file
         if not path:
@@ -813,11 +867,9 @@ class Service:
         if self.cfg.dry_run:
             path += ".dry-run"
         yes_shares = {s.name: s for s in shares if s.use_cache == "yes"}
-        lines: list[str] = []
         moved_here = {(p.share, p.relpath) for p in self.db.promoted()}
-        # Per pool: what the list protects, and how much of that was already
-        # on the pool rather than moved there by this app ("kept").
-        stats: dict[str, dict[str, int]] = {}
+        # Per pool, hottest first: (share, relpath, size, pool path).
+        hot: dict[str, list[tuple[str, str, int, str]]] = {}
         for fs in self.db.hot(self.cfg.min_score, now=now):
             share = yes_shares.get(fs.share)
             if share is None or self._excluded(fs.relpath):
@@ -829,17 +881,35 @@ class Service:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            entry = stats.setdefault(share.pool, {"listed_files": 0, "listed_bytes": 0,
-                                                  "kept_files": 0, "kept_bytes": 0})
-            entry["listed_files"] += 1
-            entry["listed_bytes"] += st.st_size
-            if (fs.share, fs.relpath) not in moved_here:
-                entry["kept_files"] += 1
-                entry["kept_bytes"] += st.st_size
-            if self.cfg.mover_ignore_style in ("pool", "both"):
-                lines.append(pool_path)
-            if self.cfg.mover_ignore_style in ("user", "both"):
-                lines.append(self._p("user", share.name, fs.relpath))
+            hot.setdefault(share.pool, []).append((fs.share, fs.relpath, st.st_size, pool_path))
+
+        lines: list[str] = []
+        # Per pool: what the list protects, how much of that was already on
+        # the pool rather than moved there by this app ("kept"), and what was
+        # left off because the pool is over its limit ("released").
+        stats: dict[str, dict[str, int]] = {}
+        for pool, files in hot.items():
+            entry = stats[pool] = {"listed_files": 0, "listed_bytes": 0, "kept_files": 0, "kept_bytes": 0,
+                                   "released_files": 0, "released_bytes": 0}
+            budget = self._ignore_budget(pool, sum(f[2] for f in files)) if self.cfg.ignore_list_cap else None
+            for share_name, rel, size, pool_path in files:
+                if budget is not None and entry["listed_bytes"] + size > budget:
+                    entry["released_files"] += 1
+                    entry["released_bytes"] += size
+                    continue
+                entry["listed_files"] += 1
+                entry["listed_bytes"] += size
+                if (share_name, rel) not in moved_here:
+                    entry["kept_files"] += 1
+                    entry["kept_bytes"] += size
+                if self.cfg.mover_ignore_style in ("pool", "both"):
+                    lines.append(pool_path)
+                if self.cfg.mover_ignore_style in ("user", "both"):
+                    lines.append(self._p("user", share_name, rel))
+            if entry["released_files"]:
+                log.info("pool %s is over %.0f%%: %d frequently used file(s) (%s) left off the mover "
+                         "ignore list so the mover can make room", pool, self.cfg.cache_max_percent,
+                         entry["released_files"], human(entry["released_bytes"]))
         self.db.set_meta("ignore_stats", json.dumps(
             {"at": now, "dry_run": self.cfg.dry_run, "min_score": self.cfg.min_score, "pools": stats}))
         lines.sort()

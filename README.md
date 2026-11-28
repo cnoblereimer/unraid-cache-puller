@@ -103,7 +103,7 @@ Actions on every change to `main`.
 To update: **Update Stack** (downloads the latest image), then **Compose Up**.
 Your data and settings live in `/mnt/user/appdata/cache-puller` and are kept.
 The line at the bottom of the Overview shows which build is running, e.g.
-*Cache Puller 0.3.0 (build 78eea19, 28/11/2026)*. The build changes with every
+*Cache Puller 0.3.1 (build 78eea19, 28/11/2026)*. The build changes with every
 update, so that's the way to check an update arrived; the same text is the
 first line of the container log.
 
@@ -330,6 +330,18 @@ paths; set `MOVER_IGNORE_STYLE=user` or `both` if your mover setup expects
 `/mnt/user/...` paths). It's rewritten after every cycle, so files that cool
 down drop off the list and the mover moves them to the array normally.
 
+**When the pool is too full.** The list never protects more than the pool
+limit allows. While a pool is above `CACHE_MAX_PERCENT`, Cache Puller works
+out what would be left on it once the mover has taken everything it may
+(the data the mover never moves, such as cache-only shares, plus the files on
+the list). If that is still over the limit, the least used of the frequently
+used files are left off the list until it fits, and the mover moves those to
+the array. The Overview says how many were left off. Without this, a pool
+full of frequently used files stays full, with nothing the mover is allowed
+to take. Turn it off with *Let the mover make room when the pool is over the
+limit* in Settings (`IGNORE_LIST_CAP=false`) to protect every frequently used
+file regardless.
+
 Shares set to **prefer** don't need this: the mover moves files to the pool
 anyway, and this container just makes sure the hot ones get there first.
 
@@ -351,6 +363,7 @@ the UI take precedence. Sizes accept `K`, `M`, `G`, `T` suffixes (powers of
 | `ACCESS_DEBOUNCE_MINUTES` | `15` | Repeated opens within this window count once. |
 | `CACHE_MAX_PERCENT` | `80` | Never fill a pool above this; above it, cold promoted files are moved back. |
 | `CACHE_MIN_FREE` | `50G` | Always keep this much free on the pool (the share's *minimum free space* is honoured as well). |
+| `IGNORE_LIST_CAP` | `true` | While a pool is over `CACHE_MAX_PERCENT`, keep only as many frequently used files on the mover ignore list as fit under it. |
 | `MAX_BYTES_PER_RUN` | `200G` | Data moved per cycle at most. |
 | `MAX_FILES_PER_RUN` | `1000` | Files moved per cycle at most. |
 | `MIN_FILE_SIZE` / `MAX_FILE_SIZE` | `0` / `0` | Size filters (`0` max = unlimited). |

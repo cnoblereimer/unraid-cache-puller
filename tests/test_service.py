@@ -1,3 +1,4 @@
+import json
 import os
 import time
 
@@ -188,3 +189,51 @@ def test_ignore_list_user_style(unraid, db):
         f"{mnt}/cache/media/a.mkv",
         f"{mnt}/user/media/a.mkv",
     ]
+
+
+def test_ignore_list_is_capped_while_the_pool_is_over_its_limit(unraid, db):
+    """A pool full of hot files must leave the mover something it may take."""
+    mnt = unraid.mnt_root
+    (open(f"{unraid.shares_cfg_dir}/scratch.cfg", "w")).write('shareUseCache="only"\nshareCachePool="cache"\n')
+    write(f"{mnt}/cache/scratch/transcode.tmp", b"x" * 300)          # the mover never moves this
+    sizes = {"hottest.img": 300, "warm.img": 300, "small.img": 100, "coolest.img": 300}
+    for hits, name in zip((9, 7, 5, 3), sizes):
+        write(f"{mnt}/cache/media/{name}", b"x" * sizes[name])
+        hot(db, "media", name, hits)
+    # 1300 of 1500 bytes used; the limit is 80% = 1200. Cache-only data takes
+    # 300 of that, so the list may protect 900 of the 1000 bytes of hot files.
+    usage = lambda path: PoolUsage(total=1500, used=1300, avail=200)
+    svc = make_service(unraid, db, usage=usage)
+    svc.write_mover_ignore(svc.shares(), time.time())
+    listed = sorted(os.path.basename(line) for line in open(unraid.mover_ignore_file).read().splitlines())
+    assert listed == ["hottest.img", "small.img", "warm.img"]         # the least used one that doesn't fit goes
+    stats = json.loads(db.get_meta("ignore_stats"))["pools"]["cache"]
+    assert (stats["released_files"], stats["released_bytes"], stats["listed_bytes"]) == (1, 300, 700)
+
+    # Data the mover will take anyway (not hot, in a "yes" share) is no reason to release hot files.
+    write(f"{mnt}/cache/media/download.bin", b"x" * 300)
+    os.unlink(f"{mnt}/cache/scratch/transcode.tmp")
+    svc.write_mover_ignore(svc.shares(), time.time())
+    assert len(open(unraid.mover_ignore_file).read().splitlines()) == 4
+
+    # Under the limit, or with the cap switched off, everything hot is protected.
+    os.unlink(f"{mnt}/cache/media/download.bin")
+    write(f"{mnt}/cache/scratch/transcode.tmp", b"x" * 300)
+    unraid.ignore_list_cap = False
+    svc.write_mover_ignore(svc.shares(), time.time())
+    assert len(open(unraid.mover_ignore_file).read().splitlines()) == 4
+    unraid.ignore_list_cap = True
+    svc = make_service(unraid, db, usage=lambda path: PoolUsage(total=1500, used=1100, avail=400))
+    svc.write_mover_ignore(svc.shares(), time.time())
+    assert len(open(unraid.mover_ignore_file).read().splitlines()) == 4
+
+
+def test_ignore_list_is_not_capped_when_the_pool_cannot_be_sized_up(unraid, db):
+    mnt = unraid.mnt_root
+    for i in range(4):
+        write(f"{mnt}/cache/media/f{i}.img", b"x" * 300)
+        hot(db, "media", f"f{i}.img", 5)
+    svc = make_service(unraid, db, usage=lambda path: PoolUsage(total=1500, used=1400, avail=100))
+    svc.MOVABLE_SCAN_ENTRIES = 2
+    svc.write_mover_ignore(svc.shares(), time.time())
+    assert len(open(unraid.mover_ignore_file).read().splitlines()) == 4

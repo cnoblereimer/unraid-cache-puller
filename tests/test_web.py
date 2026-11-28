@@ -259,3 +259,16 @@ def test_overview_reports_moved_and_kept_space(daemon, unraid, db):
     assert (pool["promoted_files"], pool["promoted_bytes"]) == (1, 1000)  # the unfindable one isn't counted
     assert (pool["kept_files"], pool["kept_bytes"]) == (1, 400)
     assert o["ledger"]["missing"] == 1
+
+
+def test_mover_state_in_the_api(daemon, unraid, tmp_path):
+    from cachepuller.mover import HostFS, MoverMonitor
+
+    api = Api(daemon)
+    assert api.overview()["mover"] == {"enabled": False} == api.mover()
+    (tmp_path / "proc").mkdir()
+    daemon.mover = MoverMonitor(unraid, daemon.db, proc=str(tmp_path / "proc"), host=HostFS(str(tmp_path / "host")))
+    daemon.mover.poll()
+    m = api.overview()["mover"]
+    assert m["enabled"] and not m["running"] and m["tuning"] == {"installed": None}
+    json.dumps(api.mover())

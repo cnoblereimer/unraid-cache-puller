@@ -103,7 +103,7 @@ Actions on every change to `main`.
 To update: **Update Stack** (downloads the latest image), then **Compose Up**.
 Your data and settings live in `/mnt/user/appdata/cache-puller` and are kept.
 The line at the bottom of the Overview shows which build is running, e.g.
-*Cache Puller 0.2.0 (build 78eea19, 28/11/2026)*. The build changes with every
+*Cache Puller 0.3.0 (build 78eea19, 28/11/2026)*. The build changes with every
 update, so that's the way to check an update arrived; the same text is the
 first line of the container log.
 
@@ -135,7 +135,7 @@ the Docker tab choose **Add Container** → template **cache-puller**.
 ### What the container needs, and why
 
 - `pid: host` and the `SYS_PTRACE` capability: to see which files are open
-  on the host and whether the mover is running. Without them, the container
+  on the host, whether the mover is running and what it is moving. Without them, the container
   refuses to move anything (unless you set `OPEN_FILE_CHECK=auto` or `off`,
   which isn't recommended).
 - The `SYS_ADMIN` and `DAC_READ_SEARCH` capabilities: for fanotify, which
@@ -158,8 +158,9 @@ the Docker tab choose **Add Container** → template **cache-puller**.
 started, no parity check, mover idle, open-file check working), how many
 files are being tracked, what the last run did, how full each cache pool is
 (split into what Cache Puller moved there, what was already there and is kept
-from the mover by the ignore list, and other data), and which shares are
-managed.
+from the mover by the ignore list, and other data), what the mover is doing
+or when it runs next (see [Watching the mover](#watching-the-mover)), and
+which shares are managed.
 
 **Files** lists every file that has been opened, most-used first, with its
 score, where it is now (which disk, or the cache), and what will happen to it:
@@ -273,6 +274,47 @@ Files of a share that was deleted in Unraid are forgotten too. The check looks
 up each file on the pool and the array disks, which can wake sleeping disks
 once; the *Dynamix Cache Directories* plugin avoids most of that.
 
+## Watching the mover
+
+The **Mover** card on the Overview answers three questions about Unraid's
+mover, whether it is Unraid's own or the Mover Tuning plugin:
+
+![Mover](docs/mover.png)
+
+- **What** is moving: the file in hand with its own progress bar, and, with
+  Mover Tuning, the whole plan for the run per share.
+- **Where**: the pool or disk it comes from and the disk it lands on. A move
+  "to the array" shows the actual disk as soon as Unraid has picked one.
+- **When** it will be done: overall progress, the speed right now and on
+  average, and the finish time.
+
+While the mover is idle the card shows when the next scheduled run is, whether
+that run will move anything (Mover Tuning only moves once a pool is above its
+threshold; the bar shows where the pool is against it), the rules in force
+(age filter, test mode, whether Mover Tuning is using Cache Puller's ignore
+list) and what the last run did. Finished runs that moved something are also
+listed in **Activity**.
+
+Where the figures come from, best first:
+
+| Source | Works with | Gives |
+|---|---|---|
+| The mover's status file (`/usr/local/emhttp/state/mover.ini`) | Mover Tuning 2026.10.03 or newer; Unraid 7.4+ with *Mover Progress* switched on in Mover Settings | Total, remaining, current file, the step the run is on |
+| Mover Tuning's action list (`Mover_action_….list` in its log folder) | Mover Tuning | The plan per share, and the total when there is no status file |
+| The mover's processes (`/proc`) | Any mover | Position in the current file, the real destination disk, measured speed |
+
+With Unraid's own mover before 7.4 (or with Mover Progress off) there is no
+total to read, so the card shows the current file, where it's going and the
+speed, but no finish time.
+
+Nothing extra has to be mounted: the status file is in `/var/local/emhttp`,
+and the server's schedule, Mover Tuning's settings and its lists are read
+through `/proc/1/root`, which `pid: host` and `SYS_PTRACE` already make
+available. Everything is read-only; Cache Puller never starts, stops or
+changes the mover. If your setup doesn't allow `/proc/1/root`, mount the
+server's root read-only (e.g. `- /:/host:ro`) and set `HOST_ROOT=/host`.
+`cache-puller check` says whether the server's files are readable.
+
 ## Mover integration
 
 For shares set to **yes** (mover: pool → array), the stock mover moves
@@ -326,6 +368,8 @@ the UI take precedence. Sizes accept `K`, `M`, `G`, `T` suffixes (powers of
 | `MOVER_IGNORE_STYLE` | `pool` | `pool`, `user` or `both` path style. |
 | `MOVER_PID_FILES` *(env only)* | `/proc/1/root/var/run/mover.pid` | Pid files that mean "mover running". |
 | `MOVER_PROCESS_NAMES` *(env only)* | `mover,age_mover` | Process names that mean "mover running". |
+| `MOVER_MONITOR` *(env only)* | `true` | Watch the mover and show it on the Overview. |
+| `HOST_ROOT` *(env only)* | `/proc/1/root` | Where the server's own files (schedule, Mover Tuning settings and lists) can be read. |
 | `LOG_LEVEL` *(env only)* | `INFO` | |
 | `TRACKER` *(env only)* | `auto` | `auto` = fanotify where possible, else inotify; `fanotify`; `inotify`. |
 | `UI_PORT` *(env only)* | `8080` | Web UI port inside the container; `0` disables the UI. |
@@ -380,6 +424,7 @@ Modules:
 | `tracker.py`, `fanotify.py`, `inotify.py` | access tracking |
 | `db.py` | scores, promoted files, history |
 | `safety.py` | open-file and mover checks |
+| `mover.py`, `cron.py` | watching the mover: progress, destination, finish time, next run |
 | `transfer.py` | the verified move |
 | `service.py` | planning and running a cycle |
 | `daemon.py` | run loop, live settings reload |

@@ -55,6 +55,11 @@ def cmd_run(cfg: Config, store: SettingsStore) -> int:
     daemon.service.journal.recover()
     _warn_about_setup(cfg, daemon.service)
     tracker.start()
+    if cfg.mover_monitor:
+        from .mover import MoverMonitor
+
+        daemon.mover = MoverMonitor(cfg, db)
+        daemon.mover.start()
     server = None
     port = int(os.environ.get("UI_PORT", "8080") or 0)
     if port:
@@ -66,6 +71,8 @@ def cmd_run(cfg: Config, store: SettingsStore) -> int:
         log.info("shutting down")
         if server is not None:
             server.shutdown()
+        if daemon.mover is not None:
+            daemon.mover.stop()
         tracker.stop()
         db.close()
     return 0
@@ -126,6 +133,18 @@ def cmd_check(cfg: Config) -> int:
         ok = False
     mover = mover_running(cfg.mover_pid_files, cfg.mover_process_names)
     line("warn" if mover else "ok", f"mover running: {mover or 'no'}")
+    if cfg.mover_monitor:
+        from .mover import MoverMonitor
+
+        monitor = MoverMonitor(cfg)
+        monitor.poll()
+        m = monitor.state()
+        tuning = m["tuning"] or {}
+        line("ok" if m["sources"].get("host") else "warn",
+             f"mover monitor: host files {'readable' if m['sources'].get('host') else 'NOT readable'} "
+             f"through {cfg.host_root}; Mover Tuning "
+             + ("installed" if tuning.get("installed") else "not found" if tuning.get("installed") is False else "unknown")
+             + f"; {len(m['schedule'])} schedule(s) found")
 
     db = _open_db(cfg)
     service = Service(cfg, db, open_checker=_NoCheck())

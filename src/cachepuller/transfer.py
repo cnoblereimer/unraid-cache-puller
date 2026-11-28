@@ -79,12 +79,14 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
-def _copy_xattrs(src: str, dst: str) -> None:
+def _copy_xattrs(src: str, dst: str, skip: tuple[str, ...] = ()) -> None:
     try:
         names = os.listxattr(src, follow_symlinks=False)
     except OSError:
         return
     for name in names:
+        if name in skip:
+            continue
         try:
             os.setxattr(dst, name, os.getxattr(src, name, follow_symlinks=False), follow_symlinks=False)
         except OSError as exc:
@@ -175,8 +177,14 @@ def safe_move(
     min_age: float = 0.0,
     now: float | None = None,
     journal: "Journal | None" = None,
+    set_xattrs: dict[str, bytes] | None = None,
+    skip_xattrs: tuple[str, ...] = (),
 ) -> int:
     """Move one regular file between filesystems. Returns the size moved.
+
+    ``set_xattrs`` are put on the new copy before it is published (so the
+    file never exists at its destination without them); ``skip_xattrs`` are
+    not copied from the source.
 
     Raises TransferAborted when a safety check fails (nothing changed), or
     OSError on I/O failure (partial state is rolled back).
@@ -211,7 +219,12 @@ def safe_move(
         if copied != before.size:
             raise TransferAborted(f"size changed during copy ({before.size} -> {copied})")
         _copy_owner_mode(src_st, tmp)
-        _copy_xattrs(src, tmp)
+        _copy_xattrs(src, tmp, skip_xattrs)
+        for name, value in (set_xattrs or {}).items():
+            try:
+                os.setxattr(tmp, name, value, follow_symlinks=False)
+            except OSError as exc:  # filesystem without user xattrs: not fatal
+                log.debug("xattr %s not set on %s: %s", name, tmp, exc)
         os.utime(tmp, ns=(src_st.st_atime_ns, src_st.st_mtime_ns), follow_symlinks=False)
 
         if os.path.getsize(tmp) != copied:

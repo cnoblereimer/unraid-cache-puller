@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
 import os
 import stat
@@ -13,6 +14,7 @@ from typing import Callable
 
 from .config import Config
 from .db import Database, FileFilter, Promoted, is_hot
+from .ledger import MARKER, make_marker, read_marker, write_marker
 from .safety import OpenFileChecker, mover_running
 from .transfer import Journal, TransferAborted, ensure_parents, safe_move
 from .tracker import TEMP_PREFIX
@@ -62,6 +64,12 @@ class FileCheck:
 MASS_MISSING_FRACTION = 0.5
 MASS_MISSING_MIN = 50
 
+# A file this app moved to a pool that can't be found on the pool OR the array
+# stays on record this long before it is written off, in case the disk or the
+# path is only temporarily unavailable. (Found on the array, it is recorded as
+# moved back by the mover right away.)
+LEDGER_GRACE = 6 * 3600.0
+
 
 @dataclass
 class CleanupReport:
@@ -105,6 +113,10 @@ class Service:
         self.usage_fn = usage_fn
         self.stop = stop or threading.Event()
         self.journal = Journal(os.path.join(cfg.config_dir, "transfer.journal"))
+        # Moved files currently not found anywhere -> when that was first seen.
+        self._missing_since: dict[tuple[str, str], float] = {}
+        self.resync_needed = False
+        self.last_resync: dict | None = None
 
     # -- discovery ---------------------------------------------------------
 
@@ -184,7 +196,7 @@ class Service:
         shares = self.shares()
         disks = self.disks()
         self.db.prune(now=now)
-        self._reconcile_promoted(shares, disks)
+        self._reconcile_promoted(disks, now)
 
         reason = self.blocked_reason()
         if reason:
@@ -212,13 +224,197 @@ class Service:
         )
         return report
 
-    def _reconcile_promoted(self, shares: list[Share], disks: list[str]) -> None:
-        """Forget promoted entries that are no longer (only) on their pool."""
-        names = {s.name for s in shares}
+    # -- the record of files moved to pools -----------------------------------
+
+    def _reconcile_promoted(self, disks: list[str], now: float) -> None:
+        """Bring the record of files moved to pools in line with the disks.
+
+        A record is never dropped silently or on a single failed lookup:
+
+        * still on the pool: kept (size refreshed, marker added if missing);
+        * not on the pool but on an array disk: the mover moved it back, which
+          is written to the activity log;
+        * found nowhere: kept for LEDGER_GRACE in case the pool, a disk or the
+          path is temporarily unavailable, then logged as gone. A rename is
+          picked up by resync_ledger() through the file's marker.
+        """
+        blocked = self.cleanup_blocked()  # array stopped etc.: can't tell where files are
+        mounted: dict[str, bool] = {}
+        current: set[tuple[str, str]] = set()
         for p in self.db.promoted():
-            pool_path = self._p(p.pool, p.share, p.relpath)
-            if p.share not in names or not os.path.lexists(pool_path):
+            key = (p.share, p.relpath)
+            current.add(key)
+            if p.pool not in mounted:
+                mounted[p.pool] = pool_mounted(self.cfg, p.pool, self.require_mounts)
+            if not mounted[p.pool]:
+                continue
+            path = self._p(p.pool, p.share, p.relpath)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                st = None
+            except OSError:
+                continue
+            if st is not None:
+                self._missing_since.pop(key, None)
+                if st.st_size != p.size:
+                    self.db.update_promoted_size(p.share, p.relpath, st.st_size)
+                if not self.cfg.dry_run and read_marker(path) is None:
+                    write_marker(path, p.origin_disk, p.promoted_at)
+                continue
+            if blocked:
+                continue
+            disk = next((d for d in disks if os.path.lexists(self._p(d, p.share, p.relpath))), None)
+            if disk is not None:
                 self.db.remove_promoted(p.share, p.relpath)
+                self.db.log_action("mover", p.share, p.relpath, path, self._p(disk, p.share, p.relpath),
+                                   p.size, "ok", f"now on {disk}: moved back by the mover")
+                self._missing_since.pop(key, None)
+                continue
+            first = self._missing_since.get(key)
+            if first is None:
+                self._missing_since[key] = now
+                self.resync_needed = True  # it may have been renamed: look for its marker
+            elif now - first >= LEDGER_GRACE:
+                self.db.remove_promoted(p.share, p.relpath)
+                self.db.log_action("gone", p.share, p.relpath, path, None, p.size, "ok",
+                                   "no longer on the cache or the array (deleted or renamed)")
+                self._missing_since.pop(key, None)
+        for key in list(self._missing_since):  # (list(): the web UI reads this from another thread)
+            if key not in current:
+                self._missing_since.pop(key, None)
+
+    def missing_promoted(self) -> set[tuple[str, str]]:
+        """Recorded files that currently can't be found (within the grace period)."""
+        return set(list(self._missing_since))
+
+    def _top_dir(self, path: str | None) -> str:
+        """The pool or disk name of an absolute path under the mount root."""
+        if not path:
+            return ""
+        rel = os.path.relpath(path, self.cfg.mnt_root)
+        return "" if rel.startswith("..") else rel.split(os.sep, 1)[0]
+
+    def resync_ledger(self) -> dict:
+        """Restore records of files this app moved to a pool.
+
+        1. Once: replay the activity log. A successful move to a pool with no
+           later move back, whose file is still on the pool with the same
+           size, is put back on record (and marked).
+        2. Scan the shares on their pools for files carrying this app's
+           marker that are not on record (lost rows, renamed files/folders).
+        """
+        report = {"started": time.time(), "finished": None, "from_history": 0, "from_markers": 0,
+                  "bytes": 0, "scanned": 0, "skipped_reason": None}
+        reason = self.cleanup_blocked()
+        if reason:
+            report["skipped_reason"] = reason
+            report["finished"] = time.time()
+            self.last_resync = report
+            return report
+        mounted: dict[str, bool] = {}
+
+        def is_mounted(pool: str) -> bool:
+            if pool not in mounted:
+                mounted[pool] = pool_mounted(self.cfg, pool, self.require_mounts)
+            return mounted[pool]
+
+        known: set[tuple[str, str]] = set()
+        # Recorded files not at their path right now, by what their marker
+        # says, to recognise them if they turn up under a new name.
+        absent: dict[tuple[str, str, int, int], Promoted] = {}
+        for p in self.db.promoted():
+            known.add((p.share, p.relpath))
+            if not is_mounted(p.pool):
+                continue
+            path = self._p(p.pool, p.share, p.relpath)
+            if not os.path.lexists(path):
+                absent[(p.pool, p.origin_disk, round(p.promoted_at), p.size)] = p
+            elif not self.cfg.dry_run and read_marker(path) is None:
+                write_marker(path, p.origin_disk, p.promoted_at)  # records from older versions
+
+        if self.db.get_meta("ledger_history_replayed") is None:
+            complete = True
+            for share, rel, src, dst, size, ts in self.db.unrecorded_promotions():
+                if self.stop.is_set():
+                    complete = False
+                    break
+                pool = self._top_dir(dst)
+                if not pool or (share, rel) in known or dst != self._p(pool, share, rel):
+                    continue
+                if not is_mounted(pool):
+                    complete = False
+                    continue
+                try:
+                    st = os.lstat(dst)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+                    continue
+                origin = self._top_dir(src)
+                self.db.add_promoted(Promoted(share, rel, pool, origin, st.st_size, ts))
+                if not self.cfg.dry_run:
+                    write_marker(dst, origin, ts)
+                self.db.log_action("recovered", share, rel, None, dst, st.st_size, "ok",
+                                   "put back on record: found in the activity log and still on the cache")
+                known.add((share, rel))
+                report["from_history"] += 1
+                report["bytes"] += st.st_size
+            if complete:
+                self.db.set_meta("ledger_history_replayed", str(int(time.time())))
+
+        for share in load_shares(self.cfg).values():
+            if not share.array_is_secondary or not is_mounted(share.pool):
+                continue
+            root = self._p(share.pool, share.name)
+            for dirpath, _dirnames, filenames in os.walk(root):
+                if self.stop.is_set():
+                    break
+                for name in filenames:
+                    report["scanned"] += 1
+                    if name.startswith(TEMP_PREFIX):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    marker = read_marker(path)
+                    if marker is None:
+                        continue
+                    rel = os.path.relpath(path, root)
+                    if (share.name, rel) in known:
+                        continue
+                    try:
+                        st = os.lstat(path)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    try:
+                        at = float(marker.get("at") or st.st_mtime)
+                    except (TypeError, ValueError):
+                        at = st.st_mtime
+                    origin = str(marker.get("origin") or "")
+                    self.db.add_promoted(Promoted(share.name, rel, share.pool, origin, st.st_size, at))
+                    old = absent.pop((share.pool, origin, round(at), st.st_size), None)
+                    if old is not None and old.share == share.name:
+                        # Same file under a new name: retire the old record.
+                        self.db.remove_promoted(old.share, old.relpath)
+                        self._missing_since.pop((old.share, old.relpath), None)
+                        known.discard((old.share, old.relpath))
+                        message = f"renamed on the cache: was {old.relpath}"
+                    else:
+                        message = "put back on record: found by its marker on the cache"
+                    self.db.log_action("recovered", share.name, rel, None, path, st.st_size, "ok", message)
+                    known.add((share.name, rel))
+                    report["from_markers"] += 1
+                    report["bytes"] += st.st_size
+        self.resync_needed = False
+        report["finished"] = time.time()
+        self.last_resync = report
+        recovered = report["from_history"] + report["from_markers"]
+        log.info("moved-files record checked: %d file(s) on the cache scanned, %d put back on record (%s)%s",
+                 report["scanned"], recovered, human(report["bytes"]),
+                 f": {report['from_history']} from the activity log, {report['from_markers']} by their marker"
+                 if recovered else "")
+        return report
 
     def _pool_budget(self, share: Share, usage: PoolUsage) -> int:
         limit_used = int(usage.total * self.cfg.cache_max_percent / 100)
@@ -449,6 +645,8 @@ class Service:
                 min_age=cfg.min_file_age,
                 now=now,
                 journal=self.journal,
+                # The file itself carries the record that we moved it here.
+                set_xattrs={MARKER: make_marker(disk, time.time())},
             )
         except TransferAborted as exc:
             log.info("skipped %s: %s", label, exc)
@@ -567,6 +765,7 @@ class Service:
                         min_age=cfg.min_file_age,
                         now=now,
                         journal=self.journal,
+                        skip_xattrs=(MARKER,),
                     )
                 except TransferAborted as exc:
                     log.info("skipped demoting %s: %s", label, exc)
@@ -615,17 +814,34 @@ class Service:
             path += ".dry-run"
         yes_shares = {s.name: s for s in shares if s.use_cache == "yes"}
         lines: list[str] = []
+        moved_here = {(p.share, p.relpath) for p in self.db.promoted()}
+        # Per pool: what the list protects, and how much of that was already
+        # on the pool rather than moved there by this app ("kept").
+        stats: dict[str, dict[str, int]] = {}
         for fs in self.db.hot(self.cfg.min_score, now=now):
             share = yes_shares.get(fs.share)
             if share is None or self._excluded(fs.relpath):
                 continue
             pool_path = self._p(share.pool, share.name, fs.relpath)
-            if not os.path.isfile(pool_path):
+            try:
+                st = os.stat(pool_path)
+            except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            entry = stats.setdefault(share.pool, {"listed_files": 0, "listed_bytes": 0,
+                                                  "kept_files": 0, "kept_bytes": 0})
+            entry["listed_files"] += 1
+            entry["listed_bytes"] += st.st_size
+            if (fs.share, fs.relpath) not in moved_here:
+                entry["kept_files"] += 1
+                entry["kept_bytes"] += st.st_size
             if self.cfg.mover_ignore_style in ("pool", "both"):
                 lines.append(pool_path)
             if self.cfg.mover_ignore_style in ("user", "both"):
                 lines.append(self._p("user", share.name, fs.relpath))
+        self.db.set_meta("ignore_stats", json.dumps(
+            {"at": now, "dry_run": self.cfg.dry_run, "min_score": self.cfg.min_score, "pools": stats}))
         lines.sort()
         tmp = f"{path}.tmp"
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)

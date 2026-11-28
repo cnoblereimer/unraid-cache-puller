@@ -7,6 +7,7 @@ import urllib.request
 import pytest
 
 from cachepuller.daemon import Daemon
+from cachepuller.db import Promoted
 from cachepuller.service import PoolUsage, Service
 from cachepuller.settings import SettingsStore
 from cachepuller.web import Api, start_web
@@ -242,3 +243,19 @@ def test_status_filter_asks_to_narrow_huge_lists(library, monkeypatch):
     assert paths(res) == ["media/c-pool.mkv"]
     # Plain sorting never needs disk checks, whatever the size.
     assert library.files(sort="hits")["too_many"] is None
+
+
+def test_overview_reports_moved_and_kept_space(daemon, unraid, db):
+    mnt = unraid.mnt_root
+    write(f"{mnt}/disk1/media/moved.mkv", b"m" * 1000)
+    write(f"{mnt}/cache/media/native.mkv", b"n" * 400)
+    hot(db, "media", "moved.mkv")
+    hot(db, "media", "native.mkv")
+    daemon.run_cycle()
+    db.add_promoted(Promoted("media", "unfindable.mkv", "cache", "disk1", 9999, time.time()))
+    daemon.service._reconcile_promoted(daemon.service.disks(), time.time())
+    o = Api(daemon).overview()
+    pool = o["pools"][0]
+    assert (pool["promoted_files"], pool["promoted_bytes"]) == (1, 1000)  # the unfindable one isn't counted
+    assert (pool["kept_files"], pool["kept_bytes"]) == (1, 400)
+    assert o["ledger"]["missing"] == 1

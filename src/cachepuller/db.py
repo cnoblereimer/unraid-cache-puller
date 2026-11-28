@@ -436,6 +436,38 @@ class Database:
                 (p.share, p.relpath, p.pool, p.origin_disk, p.size, p.promoted_at),
             )
 
+    def update_promoted_size(self, share: str, relpath: str, size: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE promoted SET size=? WHERE share=? AND relpath=?", (size, share, relpath)
+            )
+
+    def unrecorded_promotions(self) -> list[tuple[str, str, str, str, int, float]]:
+        """Past successful moves to a pool that are no longer on record.
+
+        For every file, looks at the newest entry in the action history that
+        changed where it is; returns (share, relpath, src, dst, size, ts) when
+        that entry is a move to a pool and the file isn't in ``promoted``.
+        """
+        with self._lock:
+            return self._conn.execute(
+                "SELECT h.share, h.relpath, h.src, h.dst, h.size, h.ts FROM history h "
+                "JOIN (SELECT share, relpath, MAX(ts) AS ts FROM history "
+                "      WHERE result='ok' AND action IN ('promote', 'demote', 'mover', 'gone') "
+                "      GROUP BY share, relpath) m "
+                "  ON h.share=m.share AND h.relpath=m.relpath AND h.ts=m.ts "
+                "WHERE h.action='promote' AND h.result='ok' AND h.dst IS NOT NULL "
+                "  AND NOT EXISTS (SELECT 1 FROM promoted p WHERE p.share=h.share AND p.relpath=h.relpath)"
+            ).fetchall()
+
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            return self._meta(key)
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+
     def remove_promoted(self, share: str, relpath: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM promoted WHERE share=? AND relpath=?", (share, relpath))

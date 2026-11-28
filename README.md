@@ -153,7 +153,8 @@ the Docker tab choose **Add Container** → template **cache-puller**.
 **Overview** shows whether it's safe to move files right now (array
 started, no parity check, mover idle, open-file check working), how many
 files are being tracked, what the last run did, how full each cache pool is
-(including how much of it Cache Puller put there), and which shares are
+(split into what Cache Puller moved there, what was already there and is kept
+from the mover by the ignore list, and other data), and which shares are
 managed.
 
 **Files** lists every file that has been opened, most-used first, with its
@@ -214,6 +215,37 @@ immediately, no restart needed. They are saved in
 
 From the command line, `docker exec cache-puller cache-puller check`
 and `... status` show the same information.
+
+## The record of moved files
+
+Cache Puller keeps a record of every file it moved to a cache pool: the
+dashboard's pool bar is drawn from it, and only files on record are ever moved
+back when a pool gets too full. The record is kept in two places so it can't
+be lost:
+
+- **On the file itself.** A moved file carries a small marker (the extended
+  attribute `user.cachepuller`, holding the disk it came from and when). It
+  stays with the file through renames, restarts and database problems.
+- **In the database**, for speed.
+
+At every start, daily, and whenever a moved file isn't where it was, the pools
+are scanned for marked files and any that are missing from the database are
+put back on record, including under a new name after a rename. The first
+start after upgrading also replays the activity log once, to recover files
+moved by earlier versions (which didn't mark them).
+
+A record is never dropped silently:
+
+| What happened | What Cache Puller does |
+|---|---|
+| The file is on an array disk instead | Recorded as *Cache → array (by the mover)* |
+| The file can't be found on the cache or the array | Kept on record for 6 hours in case a disk is only temporarily unavailable, then recorded as *No longer on the cache* |
+| The array is stopped, or the pool isn't mounted | Nothing is changed |
+
+All of this shows up in the **Activity** tab. The marker isn't copied to the
+array when Cache Puller moves a file back. Pools need a filesystem with
+extended attributes (btrfs, XFS and ZFS all have them); without them the
+database is the only record.
 
 ## Deleted files
 

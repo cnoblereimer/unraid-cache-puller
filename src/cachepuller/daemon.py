@@ -48,6 +48,8 @@ class Daemon:
         # Bumped whenever file states may have changed (moves, cleanups,
         # settings), so cached per-file checks in the web UI get redone.
         self.generation = 0
+        self.resync_running = False
+        self._resynced_at_start = False
 
     # -- configuration -----------------------------------------------------
 
@@ -126,6 +128,7 @@ class Daemon:
             if self.tracker is not None:
                 self.tracker.flush()
             self.last_cleanup = self.service.cleanup_missing()
+            self.service.resync_ledger()
         except Exception as exc:
             log.exception("deleted-file check failed")
             self.last_cleanup = CleanupReport(started=time.time(), finished=time.time(),
@@ -135,6 +138,30 @@ class Daemon:
             self.generation += 1
             if self.cfg.cleanup_interval:
                 self.next_cleanup = time.time() + self.cfg.cleanup_interval
+
+    def _start_resync(self) -> None:
+        """Check the record of moved files against the cache, in the background."""
+        if self.resync_running or self.cleanup_running:
+            return
+        self.resync_running = True
+
+        def work() -> None:
+            try:
+                self.service.resync_ledger()
+            except Exception:
+                log.exception("checking the record of moved files failed")
+            finally:
+                self.resync_running = False
+                self.generation += 1
+
+        threading.Thread(target=work, name="resync", daemon=True).start()
+
+    def ledger_state(self) -> dict:
+        return {
+            "running": self.resync_running,
+            "missing": len(self.service.missing_promoted()),
+            "last": self.service.last_resync,
+        }
 
     def check_deleted(self, now: float | None = None) -> int:
         """Forget files that were deleted a minute ago and are really gone."""
@@ -173,8 +200,13 @@ class Daemon:
                 log.exception("could not check deleted files")
             if self.next_cleanup is not None and time.time() >= self.next_cleanup and not self.cleanup_running:
                 self._start_cleanup()
+            if not self._resynced_at_start or self.service.resync_needed:
+                self._resynced_at_start = True
+                self._start_resync()
             if time.time() >= self.next_cycle:
                 self.run_cycle()
+                if self.service.resync_needed:  # a moved file isn't where it was: look for it now
+                    self._start_resync()
             self._wake.clear()
             self._wake.wait(min(60, max(0.5, self.next_cycle - time.time())))
             if self.stop.is_set():

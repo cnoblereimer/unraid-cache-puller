@@ -17,6 +17,8 @@
   --neutral-bg: #eef0f4;
   --bar: #dfe3ea;
   --bar-pool: #8d99ae;
+  --series-moved: #f47230;
+  --series-kept: #257de0;
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .08);
   color-scheme: light;
 }
@@ -40,6 +42,8 @@
     --neutral-bg: #262c38;
     --bar: #2b3240;
     --bar-pool: #58637a;
+    --series-moved: #e76624;
+    --series-kept: #338ced;
     --shadow: none;
     color-scheme: dark;
   }
@@ -140,10 +144,20 @@ main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 96px; }
 .pool + .pool { margin-top: 18px; }
 .pool-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
 .pool-name { font-weight: 600; }
-.bar { position: relative; height: 14px; background: var(--bar); border-radius: 7px; overflow: visible; }
-.bar .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 7px 0 0 7px; }
-.bar .fill.other { background: var(--bar-pool); }
-.bar .fill.mine { background: var(--accent); border-radius: 0; }
+.bar { position: relative; height: 10px; background: var(--bar); border-radius: 5px; overflow: visible; }
+/* Segments sit on the track with a 2px gap in the surface colour between them. */
+.bar .segs { display: flex; gap: 2px; height: 100%; border-radius: 5px; overflow: hidden; background: var(--panel); width: 100%; }
+.bar .segs::after { content: ""; flex: 1; background: var(--bar); }
+.bar .seg { flex: none; min-width: 2px; }
+.seg.moved, .swatch.moved { background: var(--series-moved); }
+.seg.kept, .swatch.kept { background: var(--series-kept); }
+.seg.other, .swatch.other { background: var(--bar-pool); }
+.parts { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; font-size: 13px; }
+.parts li { display: grid; grid-template-columns: 10px 1fr; column-gap: 8px; align-items: baseline; }
+.parts .swatch { width: 10px; height: 10px; border-radius: 3px; display: block; }
+.parts .part-name { color: var(--text); margin-right: 6px; }
+.parts .part-figure { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pool + .legend, .legend + .hint { margin-top: 10px; }
 .bar .limit { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--text); opacity: .7; }
 .legend { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 8px; color: var(--muted); font-size: 12.5px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }

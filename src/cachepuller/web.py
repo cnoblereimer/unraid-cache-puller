@@ -55,14 +55,22 @@ class Api:
         managed = managed_shares(cfg, all_shares)
         managed_names = {s.name for s in managed}
         tracked, hot_by_share = self._counts(now)
-        promoted = d.db.promoted()
+        # Files on record that can't be found right now don't count as on the cache.
+        missing = svc.missing_promoted()
+        promoted = [p for p in d.db.promoted() if (p.share, p.relpath) not in missing]
+        try:
+            ignore = json.loads(d.db.get_meta("ignore_stats") or "{}")
+        except ValueError:
+            ignore = {}
 
         pools = []
         for pool in sorted({s.pool for s in managed}):
             entry = {"name": pool, "mounted": pool_mounted(cfg, pool, cfg.require_mounts),
                      "limit_percent": cfg.cache_max_percent, "min_free": cfg.cache_min_free,
                      "promoted_bytes": sum(p.size for p in promoted if p.pool == pool),
-                     "promoted_files": sum(1 for p in promoted if p.pool == pool)}
+                     "promoted_files": sum(1 for p in promoted if p.pool == pool),
+                     "kept_bytes": 0, "kept_files": 0, "listed_files": 0}
+            entry.update(ignore.get("pools", {}).get(pool, {}))
             if entry["mounted"]:
                 try:
                     u = svc.usage_fn(os.path.join(cfg.mnt_root, pool))
@@ -98,6 +106,8 @@ class Api:
             "tracker": d.tracker_state(),
             "cycle": d.cycle_state(),
             "cleanup": d.cleanup_state(),
+            "ledger": d.ledger_state(),
+            "ignore_stats_at": ignore.get("at"),
             "counts": {
                 "tracked": tracked,
                 "hot": sum(hot_by_share.values()),

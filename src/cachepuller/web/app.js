@@ -231,11 +231,10 @@ function renderOverview(o) {
 
   // Pools
   if (o.pools.length) {
-    nodes.push(el("div", { class: "card" }, el("h2", {}, "Cache pools"), o.pools.map(renderPool),
+    nodes.push(el("div", { class: "card" }, el("h2", {}, "Cache pools"), o.pools.map((p) => renderPool(p, o)),
       el("div", { class: "legend" },
-        el("span", {}, el("i", { style: { background: "var(--accent)" } }), "moved here by Cache Puller"),
-        el("span", {}, el("i", { style: { background: "var(--bar-pool)" } }), "other data"),
-        el("span", {}, el("i", { style: { background: "var(--text)", width: "3px" } }), "maximum usage setting"))));
+        el("span", {}, el("i", { style: { background: "var(--text)", width: "3px" } }), "maximum usage setting")),
+      poolNotes(o)));
   }
 
   // Shares
@@ -275,22 +274,55 @@ function stat(value, label) {
   return el("div", { class: "stat" }, el("div", { class: "value" }, value), el("div", { class: "label" }, label));
 }
 
-function renderPool(p) {
+function renderPool(p, o) {
   if (!p.mounted || !p.total) {
     return el("div", { class: "pool" }, el("div", { class: "pool-head" },
       el("span", { class: "pool-name" }, p.name), el("span", { class: "badge bad" }, p.error || "not mounted")));
   }
-  const pct = (n) => Math.max(0, Math.min(100, (n / p.total) * 100));
-  const mine = Math.min(p.promoted_bytes, p.used);
+  const share = (n) => Math.max(0, Math.min(100, (n / p.total) * 100));
+  // Parts of the used space, in bar order. Clamped so they never exceed it.
+  const moved = Math.min(p.promoted_bytes, p.used);
+  const kept = Math.min(p.kept_bytes || 0, p.used - moved);
+  const other = Math.max(0, p.used - moved - kept);
+  const keptName = o.dry_run ? "Already here; would be kept from the mover (dry run)"
+    : "Already here, kept from the mover by Cache Puller";
+  const parts = [
+    { cls: "moved", name: "Moved here by Cache Puller", bytes: moved, files: p.promoted_files },
+    { cls: "kept", name: keptName, bytes: kept, files: p.kept_files || 0, hide: !o.mover_ignore_file },
+    { cls: "other", name: "Other data", bytes: other, files: null },
+  ].filter((x) => !x.hide);
+  const figure = (x) => `${bytes(x.bytes)} (${share(x.bytes).toFixed(share(x.bytes) < 10 ? 1 : 0)}% of the pool)`
+    + (x.files === null ? "" : ` · ${x.files.toLocaleString()} file${x.files === 1 ? "" : "s"}`);
+  const label = parts.map((x) => `${x.name}: ${figure(x)}`).join("; ");
   return el("div", { class: "pool" },
     el("div", { class: "pool-head" },
       el("span", { class: "pool-name" }, p.name),
       el("span", { class: "hint", style: { margin: 0 } },
-        `${bytes(p.used)} of ${bytes(p.total)} used (${pct(p.used).toFixed(0)}%) · ${bytes(p.avail)} free · limit ${p.limit_percent}%`)),
-    el("div", { class: "bar", title: `${bytes(mine)} moved here by Cache Puller` },
-      el("div", { class: "fill other", style: { width: pct(p.used) + "%" } }),
-      el("div", { class: "fill mine", style: { left: pct(p.used - mine) + "%", width: pct(mine) + "%" } }),
-      el("div", { class: "limit", style: { left: p.limit_percent + "%" }, title: `maximum usage: ${p.limit_percent}%` })));
+        `${bytes(p.used)} of ${bytes(p.total)} used (${share(p.used).toFixed(0)}%) · ${bytes(p.avail)} free · limit ${p.limit_percent}%`)),
+    el("div", { class: "bar", role: "img", "aria-label": `${p.name}: ${label}; ${bytes(p.avail)} free` },
+      el("div", { class: "segs" }, parts.filter((x) => x.bytes > 0).map((x) =>
+        el("div", { class: "seg " + x.cls, style: { width: share(x.bytes) + "%" }, title: `${x.name}: ${figure(x)}` }))),
+      el("div", { class: "limit", style: { left: p.limit_percent + "%" }, title: `maximum usage setting: ${p.limit_percent}%` })),
+    el("ul", { class: "parts" }, parts.map((x) => el("li", {},
+      el("i", { class: "swatch " + x.cls, "aria-hidden": "true" }),
+      el("div", {}, el("span", { class: "part-name" }, x.name), " ",
+        el("span", { class: "part-figure" }, figure(x)))))));
+}
+
+function poolNotes(o) {
+  const notes = [];
+  if (o.mover_ignore_file && o.ignore_stats_at) {
+    notes.push(`"Kept from the mover" is measured at the end of each run (last: ${ago(o.ignore_stats_at)}), with the minimum score in use then.`);
+  }
+  const l = o.ledger || {};
+  if (l.running) notes.push("Checking the record of moved files against the cache…");
+  if (l.missing) notes.push(`${l.missing.toLocaleString()} moved file(s) can't be found right now. They stay on record for a few hours in case a disk is only temporarily unavailable, and aren't counted above.`);
+  const last = l.last;
+  if (last && last.finished && !last.skipped_reason) {
+    const n = last.from_history + last.from_markers;
+    if (n) notes.push(`Last check (${ago(last.finished)}) put ${n.toLocaleString()} file(s) (${bytes(last.bytes)}) back on record: see the Activity tab.`);
+  }
+  return notes.map((t) => el("p", { class: "hint" }, t));
 }
 
 // ---- files -------------------------------------------------------------------
@@ -480,6 +512,14 @@ async function exclude(r, btn) {
 
 // ---- activity ----------------------------------------------------------------
 
+const ACTIONS = {
+  promote: "Array → cache",
+  demote: "Cache → array",
+  mover: "Cache → array (by the mover)",
+  gone: "No longer on the cache",
+  recovered: "Put back on record",
+};
+
 async function loadActivity() {
   const data = await api("/api/activity?limit=200");
   const RESULT = { ok: ["Done", "ok"], skipped: ["Skipped", "warn"], error: ["Failed", "bad"] };
@@ -487,13 +527,13 @@ async function loadActivity() {
     const [label, cls] = RESULT[r.result] || [r.result, ""];
     return el("tr", {},
       el("td", { class: "nowrap", title: when(r.ts) }, ago(r.ts)),
-      el("td", { class: "nowrap" }, r.action === "promote" ? "Array → cache" : "Cache → array"),
+      el("td", { class: "nowrap" }, ACTIONS[r.action] || r.action),
       el("td", { class: "path" }, el("div", { class: "share" }, r.share), el("div", { class: "name" }, r.relpath)),
       el("td", { class: "num" }, bytes(r.size)),
       el("td", {}, el("span", { class: "badge " + cls }, label), r.message ? el("div", { class: "reason" }, r.message) : null));
   });
   $("#activity-table").replaceChildren(
-    el("thead", {}, el("tr", {}, el("th", {}, "When"), el("th", {}, "Direction"), el("th", {}, "File"),
+    el("thead", {}, el("tr", {}, el("th", {}, "When"), el("th", {}, "What"), el("th", {}, "File"),
       el("th", { class: "num" }, "Size"), el("th", {}, "Result"))),
     el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { colspan: 5, class: "empty" },
       state.overview && state.overview.dry_run
